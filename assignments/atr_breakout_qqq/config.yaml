@@ -1,0 +1,39 @@
+# ============================================================
+# ATR Breakout QQQ — Master Configuration
+# ============================================================
+
+data:
+  qqq_path: "data/raw/QQQ Daily.csv"
+  spy_path: "data/raw/SPY Daily.csv"
+  bil_path: "data/raw/BIL_IBKR_daily_TRADES.csv"
+  bil_use_yfinance_adj: true       # 是否用 yfinance 的 BIL Adj Close
+  start_date: "2016-03-01"
+  end_date: "2026-02-26"
+
+strategy:
+  N: 20            # rolling high lookback
+  p: 14            # ATR period
+  k: 1.0           # entry ATR multiplier
+  H: 5             # hold trading days
+  k_stop: 1.0      # stop-loss ATR multiplier (locked at entry)
+
+execution:
+  cost_round_trip: 0.0012   # 0.12% round trip = 0.06% per side
+  cost_per_side: 0.0006
+
+sweep:
+  N: [10, 15, 20, 30, 50]
+  p: [7, 10, 14, 21]
+  k: [0.5, 1.0, 1.5, 2.0]
+  H: [3, 5, 10, 20]
+
+wfo:
+  is_years: 4
+  oos_years: 1
+  step_years: 1
+  min_trades_filter: 5    # IS 至少 5 筆交易才採用該參數組
+
+reporting:
+  font_zh: "Microsoft JhengHei"
+  output_dir: "output"
+  figure_dpi: 130

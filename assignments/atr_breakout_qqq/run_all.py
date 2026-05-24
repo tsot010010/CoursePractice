@@ -1,0 +1,112 @@
+"""
+ATR Breakout QQQ — 主流程一鍵執行
+Usage: python run_all.py
+"""
+import yaml
+import pandas as pd
+from pathlib import Path
+import warnings
+warnings.filterwarnings('ignore')
+
+from src.data_loader import load_qqq, load_spy, load_bil, align_data, sanity_check
+from src.backtest import run_backtest
+from src.metrics import compute_metrics, metrics_to_df
+from src.sweep import parameter_sweep, best_params
+from src.wfo import run_wfo
+from src.report import (setup_chinese_font, plot_equity_curves, plot_drawdown,
+                        plot_param_heatmap, plot_wfo_stability, plot_is_oos_comparison,
+                        write_summary_md)
+
+
+def main():
+    cfg = yaml.safe_load(open('config.yaml', encoding='utf-8'))
+    out_dir = Path(cfg['reporting']['output_dir'])
+    out_dir.mkdir(exist_ok=True)
+    setup_chinese_font(cfg['reporting']['font_zh'])
+
+    # ===== Step 1: 載入資料 =====
+    print("=" * 60)
+    print("Step 1: 載入資料 / Loading data")
+    print("=" * 60)
+    qqq = load_qqq(cfg['data']['qqq_path'], cfg['data']['start_date'], cfg['data']['end_date'])
+    spy = load_spy(cfg['data']['spy_path'], cfg['data']['start_date'], cfg['data']['end_date'])
+    bil = load_bil(cfg['data']['bil_path'], cfg['data']['start_date'], cfg['data']['end_date'],
+                   use_yfinance_adj=cfg['data']['bil_use_yfinance_adj'])
+    data = align_data(qqq, spy, bil)
+    sanity = sanity_check(data)
+    print("\n資料檢查 / Sanity Check:")
+    for k, v in sanity.items():
+        print(f"  {k}: {v}")
+    data.to_parquet(out_dir / 'aligned_data.parquet', index=False)
+
+    # ===== Step 2: 預設參數回測 =====
+    print("\n" + "=" * 60)
+    print("Step 2: 預設參數回測 / Default backtest")
+    print("=" * 60)
+    s = cfg['strategy']
+    cps = cfg['execution']['cost_per_side']
+    res = run_backtest(data, N=s['N'], p=s['p'], k=s['k'], H=s['H'],
+                       k_stop=s['k_stop'], cost_per_side=cps)
+    m_strat = compute_metrics(res['equity_df'], res['trades_df'], 'equity')
+    m_qqq = compute_metrics(res['equity_df'].assign(daily_return=res['equity_df']['qqq_bh_equity'].pct_change().fillna(0)),
+                            None, 'qqq_bh_equity')
+    m_spy = compute_metrics(res['equity_df'].assign(daily_return=res['equity_df']['spy_bh_equity'].pct_change().fillna(0)),
+                            None, 'spy_bh_equity')
+    metrics_table = metrics_to_df([m_strat, m_qqq, m_spy], ['ATR Strategy', 'QQQ B&H', 'SPY B&H'])
+    metrics_table.to_csv(out_dir / 'default_metrics.csv', index=False)
+    res['equity_df'].to_csv(out_dir / 'default_equity.csv', index=False)
+    res['trades_df'].to_csv(out_dir / 'default_trades.csv', index=False)
+    print("\n預設參數績效:")
+    print(metrics_table.to_string(index=False))
+
+    plot_equity_curves(res['equity_df'], out_dir / 'fig_equity_default.png',
+                       title_suffix=' — Default Params', dpi=cfg['reporting']['figure_dpi'])
+    plot_drawdown(res['equity_df'], out_dir / 'fig_drawdown_default.png',
+                  dpi=cfg['reporting']['figure_dpi'])
+
+    # ===== Step 3: 參數掃描 =====
+    print("\n" + "=" * 60)
+    print("Step 3: 參數掃描 320 組合 / Parameter Sweep")
+    print("=" * 60)
+    sweep_df = parameter_sweep(data, cfg['sweep'], s['k_stop'], cps, desc='Full Sweep')
+    sweep_df.to_csv(out_dir / 'sweep_full.csv', index=False)
+    print(f"\n  完成 {len(sweep_df)} 組合測試")
+    bp_sharpe = best_params(sweep_df, 'Sharpe')
+    bp_calmar = best_params(sweep_df, 'Calmar')
+    print(f"  Sharpe-best: {bp_sharpe}")
+    print(f"  Calmar-best: {bp_calmar}")
+
+    for metric in ['Sharpe', 'Calmar']:
+        plot_param_heatmap(sweep_df, x_param='k', y_param='N', metric=metric,
+                           out_path=out_dir / f'fig_heatmap_NxK_{metric}.png',
+                           dpi=cfg['reporting']['figure_dpi'])
+        plot_param_heatmap(sweep_df, x_param='H', y_param='p', metric=metric,
+                           out_path=out_dir / f'fig_heatmap_pxH_{metric}.png',
+                           dpi=cfg['reporting']['figure_dpi'])
+
+    # ===== Step 4: WFO 雙軌 =====
+    print("\n" + "=" * 60)
+    print("Step 4: Walk-Forward Optimization (雙軌)")
+    print("=" * 60)
+    wfo_sharpe = run_wfo(data, cfg['sweep'], cfg['wfo'], s['k_stop'], cps, objective='Sharpe')
+    wfo_calmar = run_wfo(data, cfg['sweep'], cfg['wfo'], s['k_stop'], cps, objective='Calmar')
+
+    wfo_sharpe['fold_df'].to_csv(out_dir / 'wfo_sharpe.csv', index=False)
+    wfo_calmar['fold_df'].to_csv(out_dir / 'wfo_calmar.csv', index=False)
+    if len(wfo_sharpe['oos_equity']) > 0:
+        wfo_sharpe['oos_equity'].to_csv(out_dir / 'wfo_sharpe_oos_equity.csv', index=False)
+    if len(wfo_calmar['oos_equity']) > 0:
+        wfo_calmar['oos_equity'].to_csv(out_dir / 'wfo_calmar_oos_equity.csv', index=False)
+
+    plot_wfo_stability(wfo_sharpe['fold_df'], out_dir / 'fig_wfo_stability_sharpe.png',
+                       dpi=cfg['reporting']['figure_dpi'])
+    plot_wfo_stability(wfo_calmar['fold_df'], out_dir / 'fig_wfo_stability_calmar.png',
+                       dpi=cfg['reporting']['figure_dpi'])
+    plot_is_oos_comparison(wfo_sharpe['fold_df'], out_dir / 'fig_is_oos_sharpe.png',
+                           dpi=cfg['reporting']['figure_dpi'])
+    plot_is_oos_comparison(wfo_calmar['fold_df'], out_dir / 'fig_is_oos_calmar.png',
+                       dpi=cfg['reporting']['figure_dpi'])
+
+
+if __name__ == '__main__':
+    main()
